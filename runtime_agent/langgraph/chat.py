@@ -582,6 +582,11 @@ def get_max_output_tokens(model_id: str = "") -> int:
     mid = (model_id or "").lower()
     if is_fable_model(model_id):
         return 128000
+    # AWS Bedrock model cards: GPT-6.3 Astra 130K; GPT-6 / 6.2 Astra 128K.
+    if "gpt-6.3-astra" in mid:
+        return 130000
+    if "astra" in mid and "gpt-6" in mid:
+        return 128000
     if "claude-sonnet-5" in mid or "claude-5-sonnet" in mid:
         return 128000
     if "claude-opus-5" in mid or "claude-5-opus" in mid:
@@ -2184,23 +2189,29 @@ def get_tool_info(tool_name, tool_content):
     return content, urls, tool_references
 
 
-def append_tool_guidance_to_prompt(system_prompt: str, mcp_servers: list) -> str:
+def append_tool_guidance_to_prompt(
+    system_prompt: str,
+    mcp_servers: list,
+    skill_list: list | None = None,
+) -> str:
     """Append tool-specific usage guidance to the system prompt based on selected MCP servers.
 
     Add new guidance rules here as MCP servers are introduced.
     """
-    if not mcp_servers:
+    extras: list[str] = []
+    selected_skills = {str(name).lower() for name in (skill_list or []) if name}
+    if "diagram-style" in selected_skills:
+        extras.append(skill.DIAGRAM_STYLE_GUIDANCE)
+
+    if not mcp_servers and not extras:
         return system_prompt
 
-    selected = {name.lower() for name in mcp_servers}
-    extras: list[str] = []
+    selected = {name.lower() for name in (mcp_servers or [])}
 
     if "memory" in selected:
         extras.append(skill.MEMORY_RECALL_GUIDANCE)
 
     parallel_tools: list[str] = []
-    if "wiki" in selected:
-        parallel_tools.append("recall_wiki")
     if "tavily" in selected:
         parallel_tools.append("tavily_web_search")
     if "websearch" in selected:
@@ -2264,7 +2275,6 @@ async def create_agent(
     for server_name in (
         "memory",
         "graph memory",
-        "wiki",
         "kb-retriever",
         "knowledge base",
         "imageGeneration",
@@ -2415,7 +2425,9 @@ async def create_agent(
 
     tool_list = [tool.name for tool in tools] if tools else []
     logger.info(f"tool_list: {tool_list}")
-    system_prompt = append_tool_guidance_to_prompt(system_prompt, mcp_servers)
+    system_prompt = append_tool_guidance_to_prompt(
+        system_prompt, mcp_servers, skill_list=skill_list
+    )
 
     if not tools:
         logger.warning("No tools available, using general conversation mode")
@@ -2469,7 +2481,7 @@ async def get_or_create_agent(
     """Reuse the previously built LangGraph app/tools when nothing changed.
 
     ``create_agent()`` always rebuilds every MCP client from scratch (which
-    respawns stdio subprocesses such as memory/wiki/kb-retriever). That is
+    respawns stdio subprocesses such as memory/kb-retriever). That is
     correct the first time a microVM handles a session, but on every
     subsequent invoke within the *same* microVM + session, rebuilding is
     pure waste if mcp_servers/skill_list/user_id/session are unchanged.
