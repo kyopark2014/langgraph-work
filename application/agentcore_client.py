@@ -108,6 +108,17 @@ class AgentCoreService:
             logger.warning("schedule token not minted: %s", exc)
             return ""
 
+    @staticmethod
+    def _identity_token(user_id, runtime_session_id, task_id) -> str:
+        """Signed uid/session binding the runtime verifies (it cannot mint one)."""
+        try:
+            from application import runtime_identity
+
+            return runtime_identity.mint(user_id, runtime_session_id, task_id or "")
+        except Exception as exc:
+            logger.warning("runtime identity token not minted: %s", exc)
+            return ""
+
     def build_payload(
         self,
         *,
@@ -141,6 +152,9 @@ class AgentCoreService:
                 "runtime_session_id": runtime_session_id,
                 "task_id": task_id or "",
                 "schedule_token": self._schedule_token(user_id, task_id),
+                "identity_token": self._identity_token(
+                    user_id, runtime_session_id, task_id
+                ),
                 "files": files or [],
                 "notion_access_token": notion_access_token or "",
             }
@@ -246,6 +260,9 @@ class AgentCoreService:
         logger.info("agent_runtime_arn: %s", agent_runtime_arn)
         try:
             payload_log = json.loads(payload)
+            for _k in ("identity_token", "schedule_token"):
+                if payload_log.get(_k):
+                    payload_log[_k] = "***"
             if payload_log.get("notion_access_token"):
                 payload_log["notion_access_token"] = "***"
             logger.info("Payload: %s", json.dumps(payload_log, ensure_ascii=False))
