@@ -1043,7 +1043,6 @@ def _workspace_ref_to_s3_key(file_ref: str) -> str | None:
     return rel
 
 
-
 def _workspace_s3_keys(file_ref: str) -> list[str]:
     """S3 keys for the original, NFC, and NFD spellings of a workspace path."""
     import unicode_paths
@@ -2268,6 +2267,7 @@ async def create_agent(
         server_params.pop("notion-remote", None)
 
     import mcp_apps_host
+    import mcp_skills
 
     mcp_apps_host.clear()
 
@@ -2276,16 +2276,23 @@ async def create_agent(
         for cfg in (mcp_json.get("mcpServers") or {}).values()
     )
 
+    mcp_entries: list = []
     if server_params:
-        try:
-            max_retries = 3 if has_agentcore else 1
-            if has_agentcore:
-                logger.info(
-                    "Loading MCP tools from Bedrock AgentCore (cold start may take 1-2 minutes)..."
-                )
-            for server_name, params in server_params.items():
+        max_retries = 3 if has_agentcore else 1
+        if has_agentcore:
+            logger.info(
+                "Loading MCP tools from Bedrock AgentCore (cold start may take 1-2 minutes)..."
+            )
+        # Start servers together. Wall time follows the slowest server, not the sum.
+        # Cap concurrency so AgentCore CPU is not saturated by stdio cold starts.
+        init_sem = asyncio.Semaphore(_MCP_INIT_CONCURRENCY)
+
+        async def _load_one(server_name: str, params: dict) -> tuple[str, list, list]:
+            async with init_sem:
                 loaded = False
                 server_tools: list = []
+                skill_entries: list = []
+                last_error: Exception | None = None
                 for attempt in range(1, max_retries + 1):
                     try:
                         # One server per adapter so each tool keeps that server name.
@@ -2313,9 +2320,27 @@ async def create_agent(
                                 logger.warning(
                                     f"MCP Apps cache skipped for {server_name}: {app_exc}"
                                 )
+                            # Skills metadata rides the same open connection. Closing the
+                            # adapter first would respawn stdio servers just to call skills/list.
+                            try:
+                                skill_entries = await mcp_skills.discover_skills_from_connected_client(
+                                    adapter.client,
+                                    server_name,
+                                    params,
+                                )
+                            except Exception as skill_exc:
+                                skill_entries = []
+                                logger.warning(
+                                    "MCP skills discovery failed for %s: %s",
+                                    server_name,
+                                    skill_exc,
+                                )
+                                if getattr(skill_exc, "__cause__", None):
+                                    logger.warning("  cause: %s", skill_exc.__cause__)
                         loaded = True
                         break
                     except Exception as e:
+                        last_error = e
                         if attempt >= max_retries:
                             logger.error(f"Failed to load MCP server '{server_name}': {e}")
                             break
@@ -2330,7 +2355,9 @@ async def create_agent(
                         )
                         await asyncio.sleep(wait_seconds)
                 if not loaded:
-                    continue
+                    if last_error is not None:
+                        raise last_error
+                    return server_name, [], []
 
                 hidden = [
                     t.name
@@ -2340,19 +2367,28 @@ async def create_agent(
                 if hidden:
                     logger.info(f"app-only tools hidden from the model ({server_name}): {hidden}")
                     server_tools = [t for t in server_tools if t.name not in hidden]
+                return server_name, server_tools, skill_entries
 
-                for tool in wrap_tavily_mcp_tools(server_tools):
-                    logger.info(f"mcp_tool: {tool.name} (from {server_name})")
-                    if tool.name not in [t.name for t in tools]:
-                        tools.append(tool)
-                        mcp_tool_servers[tool.name] = server_name
-                    else:
-                        logger.info(f"mcp_tool of {tool.name} already in tools")
-        except Exception as e:
-            logger.error(f"Error creating MCP client or getting tools: {e}")
-            if getattr(e, "__cause__", None):
-                logger.error(f"  cause: {e.__cause__}")
-            logger.info(f"Falling back to builtin tools only (count: {len(tools)})")
+        load_results = await asyncio.gather(
+            *[_load_one(server_name, params) for server_name, params in server_params.items()],
+            return_exceptions=True,
+        )
+        for server_name, loaded in zip(server_params.keys(), load_results):
+            if isinstance(loaded, Exception):
+                logger.error(f"Failed to load MCP server '{server_name}': {loaded}")
+                if getattr(loaded, "__cause__", None):
+                    logger.error(f"  cause: {loaded.__cause__}")
+                logger.info(f"Continuing with remaining MCP servers (tools loaded: {len(tools)})")
+                continue
+            _name, server_tools, skill_entries = loaded
+            mcp_entries.extend(skill_entries)
+            for tool in wrap_tavily_mcp_tools(server_tools):
+                logger.info(f"mcp_tool: {tool.name} (from {server_name})")
+                if tool.name not in [t.name for t in tools]:
+                    tools.append(tool)
+                    mcp_tool_servers[tool.name] = server_name
+                else:
+                    logger.info(f"mcp_tool of {tool.name} already in tools")
 
     if "notion-remote" in server_params:
         try:
@@ -2373,17 +2409,14 @@ async def create_agent(
 
     tools.extend(skill.get_skill_tools())
 
-    # Skills over MCP: discover skills advertised by connected servers.
+    # Skills over MCP were listed on the same connection as list_tools().
     mcp_skill_names: list[str] = []
     try:
-        import mcp_skills
-
-        mcp_entries = await mcp_skills.discover_mcp_skills(server_params)
         mcp_skill_names = skill.register_mcp_skills(mcp_entries)
         if mcp_skill_names:
             logger.info(f"MCP skills registered: {mcp_skill_names}")
     except Exception as mcp_skill_exc:
-        logger.warning(f"MCP skills discovery skipped: {mcp_skill_exc}")
+        logger.warning(f"MCP skills registration skipped: {mcp_skill_exc}")
 
     skill_info = skill.get_skill_info(skill_list, mcp_skill_names=mcp_skill_names)
     logger.info(f"skill_info: {skill_info}")
@@ -2435,6 +2468,12 @@ active_skills = []
 current_id = None
 _active_agent_session = None
 _active_notion_authed = False
+_cached_tools = None
+_cached_system_prompt = None
+_compiled_checkpointer = None
+_agent_build_lock = asyncio.Lock()
+# Parallel MCP startup. Sequential cold start waits on the slowest server last.
+_MCP_INIT_CONCURRENCY = 6
 
 
 def _notion_mcp_requested(mcp_servers: list) -> bool:
@@ -2457,11 +2496,16 @@ async def get_or_create_agent(
 
     This wrapper compares the current call's parameters against the last
     successful build (kept in module-level globals, i.e. scoped to this
-    microVM's process) and short-circuits to the cached (app, agent_config)
-    when nothing relevant changed.
+    microVM's process) and short-circuits to the cached tools when the user,
+    MCP selection, skills, and auth are unchanged.
+
+    A new task gets a new ``runtime_session_id``. Checkpoint threads stay
+    isolated by that id, but MCP processes do not need to restart: only the
+    checkpointer and ``thread_id`` are rebound to the new session.
     """
-    global app, agent_config, active_mcp_servers, active_skills, current_id, _active_agent_session
-    global _active_notion_authed
+    global app, agent_config, active_mcp_servers, active_skills, current_id
+    global _active_agent_session, _active_notion_authed
+    global _cached_tools, _cached_system_prompt, _compiled_checkpointer
 
     session_id = runtime_session_id or _checkpoint_session_id()
     notion_authed = bool(
@@ -2469,32 +2513,56 @@ async def get_or_create_agent(
     )
     notion_needed = _notion_mcp_requested(mcp_servers)
 
-    if (
-        app is not None
-        and active_mcp_servers == mcp_servers
-        and active_skills == skill_list
-        and current_id == user_id
-        and _active_agent_session == session_id
-        and (not notion_needed or _active_notion_authed == notion_authed)
-    ):
-        logger.info(
-            f"Reusing cached agent/MCP tools (session={session_id}, "
-            f"mcp_servers={mcp_servers}, skills={skill_list})"
+    async with _agent_build_lock:
+        cache_hit = (
+            app is not None
+            and _cached_tools is not None
+            and active_mcp_servers == mcp_servers
+            and active_skills == skill_list
+            and current_id == user_id
+            and (not notion_needed or _active_notion_authed == notion_authed)
         )
+        if cache_hit:
+            set_checkpoint_session_id(session_id)
+            active_checkpointer = await ensure_checkpointer()
+            if _compiled_checkpointer is not active_checkpointer:
+                app = langgraph_agent.buildChatAgentWithHistory(
+                    _cached_tools, checkpointer=active_checkpointer
+                )
+                _compiled_checkpointer = active_checkpointer
+            thread_id = _thread_scope(session_id)
+            agent_config = {
+                "recursion_limit": 500,
+                "configurable": {
+                    "thread_id": thread_id,
+                    "tools": _cached_tools,
+                    "system_prompt": _cached_system_prompt,
+                },
+            }
+            logger.info(
+                f"Reusing cached agent/MCP tools (session={session_id}, "
+                f"mcp_servers={mcp_servers}, skills={skill_list})"
+            )
+            _active_agent_session = session_id
+            return app, agent_config
+
+        logger.info(
+            f"Building new agent/MCP tools (session={session_id}, "
+            f"previous_session={_active_agent_session}, "
+            f"mcp_servers/skills/user_id changed)"
+        )
+        active_mcp_servers = mcp_servers
+        active_skills = skill_list
+        current_id = user_id
+        _active_agent_session = session_id
+        _active_notion_authed = notion_authed if notion_needed else False
+
+        app, agent_config = await create_agent(mcp_servers, skill_list, runtime_session_id)
+        configurable = (agent_config or {}).get("configurable") or {}
+        _cached_tools = configurable.get("tools")
+        _cached_system_prompt = configurable.get("system_prompt")
+        _compiled_checkpointer = checkpointer
         return app, agent_config
-
-    logger.info(
-        f"Building new agent/MCP tools (session changed: {_active_agent_session} -> {session_id}, "
-        f"or mcp_servers/skills/user_id changed)"
-    )
-    active_mcp_servers = mcp_servers
-    active_skills = skill_list
-    current_id = user_id
-    _active_agent_session = session_id
-    _active_notion_authed = notion_authed if notion_needed else False
-
-    app, agent_config = await create_agent(mcp_servers, skill_list, runtime_session_id)
-    return app, agent_config
 
 
 async def run_langgraph_agent(query: str, mcp_servers: list, skill_list: list):
@@ -2503,12 +2571,7 @@ async def run_langgraph_agent(query: str, mcp_servers: list, skill_list: list):
     artifacts = []
     references = []
 
-    if app is None or active_mcp_servers != mcp_servers or active_skills != skill_list or current_id != user_id:
-        active_mcp_servers = mcp_servers
-        active_skills = skill_list
-        current_id = user_id
-
-        app, agent_config = await create_agent(mcp_servers, skill_list)
+    app, agent_config = await get_or_create_agent(mcp_servers, skill_list)
     
     if app is None:
         logger.error("Failed to create agent - app is None")
