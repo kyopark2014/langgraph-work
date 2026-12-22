@@ -445,7 +445,7 @@ Web UI는 **FastAPI 백엔드 + React SPA**로 구성됩니다. Streamlit을 대
 | 채팅 | `ChatThread`, `MessageBubble`, `ChatInput` | 대화 스레드, Markdown·도구 이벤트, 입력 |
 | 스트리밍 | `useChatStream` | SSE 이벤트(`token`, `tool`, `tool_result`, `done`) 처리 |
 
-사이드바 상단 **Brand**와 브라우저 탭 제목은 `config.json`의 `projectName`을 사용합니다. 하이픈(`-`)은 공백으로 바꾸고 첫 글자만 대문자로 표시합니다. (예: `langgraph-runtime` → `Langgraph runtime`)
+사이드바 상단 **Brand**와 브라우저 탭 제목은 `config.json`의 `projectName`을 사용합니다. 하이픈(`-`)은 공백으로 바꾸고 첫 글자만 대문자로 표시합니다. (예: `langgraph-work` → `Langgraph work`)
 
 ### 프론트엔드 디렉터리 (`application/web/`)
 
@@ -835,6 +835,94 @@ async def agent_langgraph(payload):
                     final_output = {"messages": [value], "image_url": []}
 ```
 
+
+## 세션별 파일 격리
+
+AgentCore Runtime의 `/mnt/workspace`는 이전에 S3 Files(NFS)로 버킷 루트 전체를 마운트했기 때문에, 에이전트가 실행한 코드가 `/mnt/workspace`를 직접 열면 다른 사용자의 파일이 보이는 문제가 있었습니다. 사용자 구분은 `{user}/...` 폴더와 애플리케이션 코드(`file_ref_guard.py`)에만 의존했습니다. 이를 AgentCore Runtime **platform V2**의 `s3BucketMount`로 바꿔, 세션마다 자기 prefix만 마운트하도록 했습니다.
+
+### 동작 방식
+
+| 구분 | 이전 (S3 Files) | 현재 (`s3BucketMount`) |
+|------|----------------|------------------------|
+| 마운트 대상 | 버킷 루트 전체 (NFS access point) | `users/{runtimeSessionId}/` 만 |
+| Runtime platform | V1 + VPC 모드 | **V2** + PUBLIC 모드 |
+| 필요한 인프라 | file system, mount target, access point, sync role, NFS 2049 보안 그룹 | 없음 (AgentCore가 Mountpoint for Amazon S3 실행) |
+| 격리 경계 | 애플리케이션 코드 | AgentCore 마운트 + IAM 조건 |
+
+```mermaid
+flowchart LR
+    A["사용자 A<br/>session = HMAC(A)"] -->|"mount /mnt/workspace"| PA["s3://bucket/users/&lt;sid-A&gt;/A/..."]
+    B["사용자 B<br/>session = HMAC(B)"] -->|"mount /mnt/workspace"| PB["s3://bucket/users/&lt;sid-B&gt;/B/..."]
+    PA --- S3[(S3 Bucket)]
+    PB --- S3
+```
+
+Runtime 생성 시 설정은 다음과 같습니다([runtime_agent/langgraph/installer.py](./runtime_agent/langgraph/installer.py)).
+
+```python
+filesystemConfigurations=[{
+    "s3BucketMount": {
+        "bucket": "<project bucket>",
+        "prefix": "users/{runtimeSessionId}/",
+        "mountPath": "/mnt/workspace",
+    }
+}]
+platformVersion="V2"
+networkConfiguration={"networkMode": "PUBLIC"}
+```
+
+`{runtimeSessionId}`는 AgentCore가 invoke 시점의 세션 ID로 치환합니다. 세션 ID는 33~256자의 영숫자, `_`, `-`여야 하며, 아래의 사용자별 UUID(36자)가 이 조건을 만족합니다.
+
+### 세션 ID 설계
+
+이 프로젝트에서 AgentCore에 전달하는 세션 ID와 애플리케이션의 task 세션 ID는 분리되어 있습니다.
+
+| ID | 값 | 용도 |
+|----|----|------|
+| AgentCore `runtimeSessionId` (헤더) | **사용자별 고정** HMAC-SHA256 → UUIDv5 | S3 마운트 prefix 결정 (`users/{sid}/`) |
+| 애플리케이션 `runtime_session_id` (payload) | task마다 `uuid4()` | LangGraph checkpoint, thread_id, 취소 플래그 |
+
+- `workspace_session_id(user_id)`([application/agentcore_runtime.py](./application/agentcore_runtime.py))는 서버 비밀키로 HMAC을 계산하므로, user_id를 알아도 세션 ID를 계산할 수 없습니다.
+- 대화 이력은 task별 `runtime_session_id`로 계속 분리되므로, 같은 사용자의 task끼리 대화가 섞이지 않습니다.
+- 서명된 identity token에 `wsid` claim을 추가했습니다. Runtime은 HTTP 세션 헤더가 이 값과 같은지 검증합니다([runtime_identity.py](./runtime_agent/langgraph/runtime_identity.py)).
+
+### 객체 키 규칙
+
+ECS에서 Runtime이 읽어야 하는 파일을 S3 API로 올릴 때는 `session_object_key()`([application/utils.py](./application/utils.py))를 거쳐 `users/{sid}/{user}/...` 형태로 저장합니다. 대상은 `upload/`, `skills/`, `llm-wiki/`, `documents/`입니다. Conversation Map 산출물 `{user}/graph/`는 세션 prefix로 올리지 않습니다. Runtime에서는 `/mnt/workspace/{user}/upload/x`가 `users/{sid}/{user}/upload/x` 객체에 대응합니다([chat.py](./runtime_agent/langgraph/chat.py)).
+
+CloudFront로 공개되는 `{user}/artifacts/`, `images/`, `docs/`는 이전과 같이 버킷 루트에 둡니다.
+
+ECS의 `/mnt/app-data`(S3 Files)는 Runtime과 다른 경로이므로, 마운트를 공유하던 동기화는 더 이상 동작하지 않습니다. 이 때문에 `_on_shared_s3files_mount()`는 항상 False를 반환하고 S3 API 미러를 수행합니다.
+
+### IAM 이중 방어
+
+Runtime 실행 역할은 세션 컨텍스트 키 `aws:AgentCoreRuntimeSourceSid`(호출 중인 세션 ID)로 접근 범위를 제한합니다. 마운트 설정이 잘못되어도 다른 세션의 prefix는 IAM에서 거부됩니다.
+
+```json
+{
+  "Sid": "SessionMountList",
+  "Effect": "Allow",
+  "Action": "s3:ListBucket",
+  "Resource": "arn:aws:s3:::<bucket>",
+  "Condition": {"StringLike": {"s3:prefix": [
+    "users/${aws:AgentCoreRuntimeSourceSid}/*",
+    "users/${aws:AgentCoreRuntimeSourceSid}"
+  ]}}
+},
+{
+  "Sid": "SessionMountObjects",
+  "Effect": "Allow",
+  "Action": ["s3:GetObject", "s3:PutObject", "s3:AbortMultipartUpload", "s3:DeleteObject"],
+  "Resource": "arn:aws:s3:::<bucket>/users/${aws:AgentCoreRuntimeSourceSid}/*"
+}
+```
+
+### 제약과 주의사항
+
+- Mountpoint for Amazon S3 기반이므로 append, in-place 수정, rename, symlink는 지원하지 않습니다. 새 파일 순차 쓰기, 전체 교체, 삭제만 가능합니다.
+- 같은 사용자의 여러 task는 같은 세션(microVM)과 같은 마운트를 공유합니다. 격리 경계는 사용자 단위입니다.
+- 기존 runtime을 `update_agent_runtime`으로 V2로 바꿀 수 있는지, 그리고 기존 `{user}/...` 데이터를 `users/{sid}/{user}/...`로 옮기는 작업은 아직 검증하지 않았습니다.
+- [installer.py](./installer.py)는 Runtime용 S3 Files를 더 이상 만들지 않습니다(ECS app-data용은 그대로). 기존 환경의 S3 Files 리소스 정리는 [uninstaller.py](./uninstaller.py)가 기존 방식대로 처리합니다. 이전 방식은 [s3files.md](./s3files.md)에 남아 있습니다.
 
 ## Session Storage
 
@@ -1556,9 +1644,9 @@ owner 스코프와 함께 쓰려면 `andAll`로 조합합니다.
 ```
 
 
-## Knowledge Graph
+## Conversation Map
 
-대화·코퍼스에서 엔티티·관계를 추출해 사용자별 지식 그래프를 만들고, Web UI의 Knowledge Graph 모달에서 탐색합니다. 파이프라인·용어 상세는 [graph/README.md](./graph/README.md)를 참고하세요.
+대화·코퍼스에서 엔티티·관계를 추출해 사용자별 지식 그래프를 만들고, Web UI의 Conversation Map 모달에서 탐색합니다. 파이프라인·용어 상세는 [graph/README.md](./graph/README.md)를 참고하세요.
 
 ### Graph Extraction
 
@@ -1576,90 +1664,6 @@ owner 스코프와 함께 쓰려면 `andAll`로 조합합니다.
 공통 UI: 좌상단 **문서검색**(Enter로 쿼리, 검색창·결과가 하나의 카드), 좌하단 그룹 범례·`Browse all`(빈 캔버스 클릭으로 범례 토글), 우하단 패턴 전환·전체 보기·레이아웃 재정렬.
 
 구현 디스패치: [patterns.py](./graph/lib/patterns.py) (`pattern1` \| `pattern2` \| `pattern3`).
-
-## Wiki
-
-**위키 코퍼스**(`raw` / Sources)를 Sync해 만드는 그래프입니다. 채팅 Knowledge Graph(`.session_storage/{user}/graph/`)와 완전히 분리됩니다. 오케스트레이터는 [sync_wiki.py](./graph/sync_wiki.py), 트리거는 Settings → Wiki → **Sync** (`wiki_jobs.py`)입니다.
-
-### Knowledge Graph와의 차이
-
-| | **Knowledge Graph** | **Wiki** |
-|--|---------------------|----------|
-| 원본 | Agent 대화 (DynamoDB task store) | `raw` / Sources / 업로드 문서 |
-| 루트 | `.session_storage/{user}/graph/` | `.session_storage/{user}/wiki/` |
-| 산출 | `out/graph.html` · `graph.json` | `wiki/graphify-out/app-graph.html` · `graph.json` |
-| API | `GET /api/graph`, `POST /api/graph/query` | `GET /api/wiki/graph`, `POST /api/wiki/query` |
-| 갱신 | Settings → **Knowledge** → Sync | Settings → Wiki → **Sync** |
-| 보기 | Settings → Knowledge → **Graph** / 브랜드 클릭 | Settings → Wiki → **Graph** |
-| Agent MCP | **`graph memory`** → `recall_graph_memory` | **`wiki`** → `recall_wiki` |
-
-시각화 패턴(Force Atlas / Neo4j Explore / Holistic View)과 문서검색 UI는 Knowledge Graph와 공통입니다. Wiki 패턴은 `graphify-out/.wiki_graph_pattern`에 저장되며, 패턴 전환 시 **재추출 없이 HTML만** 다시 생성합니다.
-
-### 폴더 위치
-
-| 역할 | 경로 |
-|------|------|
-| Wiki 루트 | `.session_storage/{user}/wiki/` (로그인 사용자별) |
-| Inbox | `{wiki}/raw/` — 넣고 싶은 원본을 모음 |
-| Sources | Settings → Wiki → Configure (최대 3개, `{wiki}/wiki_sources.json`) |
-| 산출물 | `{wiki}/graphify-out/` |
-| 앱용 HTML | `graphify-out/app-graph.html` → `GET /api/wiki/graph` |
-| JSON | `graphify-out/graph.json` |
-
-```text
-application/.session_storage/{user}/wiki/
-├── raw/                   # 논문·노트·PDF·URL 수집본 (inbox)
-├── wiki_sources.json      # Sync Sources · URL · 업로드 이력
-└── graphify-out/
-    ├── converted/         # PDF/Office → markdown 변환본
-    ├── graph.json
-    ├── GRAPH_REPORT.md
-    ├── app-graph.html     # 앱 Wiki Graph UI
-    └── cache/             # SHA256 캐시 (변경된 파일만 재처리)
-```
-
-### 문서 추가 (`raw` · Sources · URL)
-
-Settings → Wiki → **Configure**에서:
-
-- **문서 추가** — 파일 선택 후 저장 시 `{wiki}/raw/`에 복사
-- **Sources** — 로컬 폴더 최대 3개
-- **URL** — 추가 즉시 `{wiki}/raw`에 저장
-
-### Agent MCP (`wiki`)
-
-채팅에서 Wiki 코퍼스를 검색하려면 Settings → **MCP**에서 **`wiki`** 를 켭니다.
-
-| MCP | 도구 | 대상 | 동일 HTTP API | 구현 |
-|-----|------|------|---------------|------|
-| **`wiki`** | `recall_wiki(question, mode?, budget?)` | `{user}/wiki/graphify-out/graph.json` | `POST /api/wiki/query` | `runtime_agent/langgraph/mcp_wiki.py` |
-| **`graph memory`** | `recall_graph_memory(...)` | `{user}/graph/out/graph.json` | `POST /api/graph/query` | `mcp_graph_memory.py` |
-
-등록: `application/mcp.list` · `runtime_agent/langgraph/mcp.list` + `mcp_config.py` (`"wiki"` → `mcp_server_wiki.py`).
-
-### API 요약
-
-| API | 역할 |
-|-----|------|
-| `GET /api/wiki/status` | Sync 상태 |
-| `POST /api/wiki/sync` | 백그라운드 Sync enqueue |
-| `GET /api/wiki/graph` | Wiki Graph HTML |
-| `POST /api/wiki/query` | Wiki 문서검색 |
-| `GET/PUT /api/wiki/sources` | Sources 조회·저장 |
-| `POST /api/wiki/raw` | 문서 업로드 → `raw/` |
-| `POST /api/wiki/urls` | URL ingest |
-| `PATCH /api/wiki/pattern` | 시각화 패턴 |
-
-
-### Schedule
-
-EventBridge Scheduler 기반 예약 실행(`my-schedule`)이 포함되어 있습니다. Skill로 대화방에 job을 등록하면 DynamoDB + Scheduler에 저장되고, 시각에 맞춰 Lambda → ECS가 prompt를 실행한 뒤 같은 대화방에 결과를 저장합니다. Settings → **Schedule List**에서 조회·삭제할 수 있습니다.
-
-배포(기존 스택):
-
-```bash
-python3 installer.py --schedule-only
-```
 
 ## MCP APP
 

@@ -17,7 +17,7 @@ CDK 스택과 동등한 AWS 인프라를 프로그래밍 방식으로 배포합�
 
 ## 개요
 
-이 스크립트는 **langgraph-runtime** 프로젝트의 Web UI(ECS)와 Bedrock Knowledge Base 등 공통 AWS 인프라를 자동으로 생성합니다.
+이 스크립트는 **langgraph-work** 프로젝트의 Web UI(ECS)와 Bedrock Knowledge Base 등 공통 AWS 인프라를 자동으로 생성합니다.
 
 - **Web UI**: ECS Fargate (`application/` — FastAPI + 프론트엔드) — 사용자 입력·MCP/Skill 선택·결과 표시
 - **LangGraph Agent**: AgentCore Runtime (`runtime_agent/langgraph/installer.py`) — 추론·MCP·Skill 실행
@@ -50,12 +50,12 @@ CDK 스택과 동등한 AWS 인프라를 프로그래밍 방식으로 배포합�
 
 ```python
 # 기본 설정 (installer.py 상단)
-project_name = "langgraph-runtime"   # 프로젝트 이름 (최소 3자)
+project_name = "langgraph-work"   # 프로젝트 이름 (최소 3자)
 region = "us-west-2"                 # AWS 리전 (ECS·VPC·KB 등)
 AGENTCORE_GATEWAY_REGION = "us-west-2"  # AgentCore Web Search Gateway 전용 리전
 AGENTCORE_WEBSEARCH_GATEWAY_NAME = "managed-agent"
 AGENTCORE_WEBSEARCH_TARGET_NAME = "websearch"
-git_name = "langgraph-runtime"       # Git 저장소 이름 (레거시 EC2 SSM 배포용)
+git_name = "langgraph-work"       # Git 저장소 이름 (레거시 EC2 SSM 배포용)
 
 # SSE / ALB 타임아웃 (장시간 tool run 대비)
 SSE_ORIGIN_READ_TIMEOUT_SECONDS = 120
@@ -78,7 +78,7 @@ S3_FILES_APP_DATA_PREFIX = "app-data/"
 APP_DATA_MOUNT_PATH = "/mnt/app-data"
 SESSION_STORAGE_MOUNT_PATH = "/mnt/workspace"
 
-# AgentCore Runtime 이름: project_name의 '-' → '_' (예: langgraph_runtime)
+# AgentCore Runtime 이름: project_name의 '-' → '_' (예: langgraph_work)
 # agent_runtime_name(project_name)
 
 # CloudFront→ALB 오리진 검증 헤더
@@ -235,7 +235,7 @@ VPC·S3 Files 프로비저닝 **후**, CloudFront 배포로 `sharing_url`이 반
 
 | 런타임 | 설치 스크립트 | ECR / Runtime 이름 |
 |--------|--------------|-------------------|
-| LangGraph Agent | `runtime_agent/langgraph/installer.py` | `agent_runtime_name(project)` → `{project}_` 형태 (예: `langgraph_runtime`) |
+| LangGraph Agent | `runtime_agent/langgraph/installer.py` | `agent_runtime_name(project)` → `{project}_` 형태 (예: `langgraph_work`) |
 
 Runtime installer가 생성·갱신하는 주요 리소스:
 - IAM 정책/역할: `AmazonBedrockAgentCoreRuntimePolicyFor{project_name}`, `AmazonBedrockAgentCoreRuntimeRoleFor{project_name}`
@@ -500,7 +500,7 @@ Runtime installer 내부:
 - `session_storage_filesystem_configurations(config)` — S3 Files / managed 분기
 - `agent_runtime_network_configuration(config)` — VPC / PUBLIC 분기
 - `load_config()` → `_merge_application_config()` — `application/config.json`의 S3 Files 키 동기화
-- Runtime 이름: `agent_runtime_name(projectName)` (예: `langgraph_runtime`)
+- Runtime 이름: `agent_runtime_name(projectName)` (예: `langgraph_work`)
 
 완료 후 `runtime_agent/langgraph/config.json`에 `agent_runtime_arn`, `agent_runtime_role`이 기록되며, 루트 installer가 이를 `application/config.json`에 병합합니다.
 
@@ -515,16 +515,16 @@ Runtime installer 내부:
 Infrastructure Deployment Completed Successfully!
 ================================================================
 Summary:
-  S3 Bucket: storage-for-langgraph-runtime-{account_id}-us-west-2
+  S3 Bucket: storage-for-langgraph-work-{account_id}-us-west-2
   VPC ID: vpc-xxxxxxxxx
   Public Subnets: subnet-xxx, subnet-yyy
   Private Subnets: subnet-aaa, subnet-bbb
-  ALB DNS: http://alb-for-langgraph-runtime-xxxxxx.us-west-2.elb.amazonaws.com/
+  ALB DNS: http://alb-for-langgraph-work-xxxxxx.us-west-2.elb.amazonaws.com/
   CloudFront Domain: https://xxxxxxxxx.cloudfront.net
-  ECS Service: service-for-langgraph-runtime (Fargate in private subnet)
-  ECR Image: {account_id}.dkr.ecr.us-west-2.amazonaws.com/ecr-for-langgraph-runtime:YYYYMMDDHHMMSS
+  ECS Service: service-for-langgraph-work (Fargate in private subnet)
+  ECR Image: {account_id}.dkr.ecr.us-west-2.amazonaws.com/ecr-for-langgraph-work:YYYYMMDDHHMMSS
   Build Number: YYYYMMDDHHMMSS
-  S3 Vector Bucket: langgraph-runtime-{account_id}
+  S3 Vector Bucket: langgraph-work-{account_id}
   S3 Vector Index ARN: arn:aws:s3vectors:...
   Knowledge Base ID: XXXXXXXXXX
   Knowledge Base Role: arn:aws:iam::...

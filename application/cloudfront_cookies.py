@@ -46,7 +46,7 @@ def _project_name() -> str:
             return name
     except Exception:
         pass
-    return (os.environ.get("TASK_DB_PROJECT") or "langgraph-runtime").strip() or "langgraph-runtime"
+    return (os.environ.get("TASK_DB_PROJECT") or "langgraph-work").strip() or "langgraph-work"
 
 
 def _secret_name() -> str:

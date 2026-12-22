@@ -31,14 +31,14 @@ except ImportError:
     MemoryClient = None  # type: ignore
 
 # Configuration
-project_name = "langgraph-runtime" # at least 3 characters
+project_name = "langgraph-work" # at least 3 characters
 region = "us-west-2"
 AGENTCORE_GATEWAY_REGION = "us-west-2"
 AGENTCORE_WEBSEARCH_GATEWAY_NAME = "managed-agent"
 AGENTCORE_WEBSEARCH_TARGET_NAME = "websearch"
 # Web-search gateway targets use targetConfiguration.mcp.connector (added in boto3 1.43.32).
 MIN_BOTO3_VERSION_FOR_AGENTCORE_CONNECTOR = "1.43.32"
-git_name = "langgraph-runtime"
+git_name = "langgraph-work"
 # SSE streaming: long tool runs can go 30s+ without tokens; CloudFront/ALB must stay open.
 # CloudFront OriginReadTimeout account max is typically 60–120s (ALB idle can be higher).
 SSE_ORIGIN_READ_TIMEOUT_SECONDS = 60
@@ -47,7 +47,7 @@ ALB_IDLE_TIMEOUT_SECONDS = 600
 
 
 def agent_runtime_name(project_name: str) -> str:
-    """Return Bedrock AgentCore runtime name (e.g. langgraph_runtime)."""
+    """Return Bedrock AgentCore runtime name (e.g. langgraph_work)."""
     return project_name.replace("-", "_")
 
 
@@ -9550,7 +9550,23 @@ def apply_s3_files_config(
     s3_files_info: Optional[Dict[str, object]],
     s3_files_app_data_info: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
-    """Attach S3 Files session + app-data settings to application config."""
+    """Attach S3 Files app-data settings (ECS) and the runtime mount bucket."""
+    # Runtime workspace = AgentCore V2 s3BucketMount of users/{runtimeSessionId}/.
+    app_config["s3_session_bucket"] = (
+        app_config.get("s3_bucket")
+        or f"storage-for-{project_name}-{account_id}-{region}"
+    )
+    app_config["s3_session_mount_prefix"] = "users/{runtimeSessionId}/"
+    if not s3_files_info:
+        for stale in (
+            "s3_files_file_system_id",
+            "s3_files_access_point_arn",
+            "s3_files_mount_path",
+            "agent_runtime_vpc_subnets",
+            "agent_runtime_security_groups",
+            "s3_files_session_prefix",
+        ):
+            app_config.pop(stale, None)
     if s3_files_info:
         app_config["s3_files_file_system_id"] = s3_files_info.get("file_system_id", "")
         app_config["s3_files_access_point_arn"] = s3_files_info.get(
@@ -9876,14 +9892,15 @@ def main():
 
         # 5.5. S3 Files session storage (Runtime / agentcore-sessions/)
         ecs_task_role_name = f"role-ecs-task-for-{project_name}-{region}"
-        s3_files_info = create_s3_files_session_storage(vpc_info, s3_bucket_name)
-        logger.info("S3 Files session storage created...")
+        # Runtime workspace now uses AgentCore V2 s3BucketMount (per-session
+        # prefix); no S3 Files / NFS resources are created for it.
+        s3_files_info = None
 
         # 5.6. S3 Files app-data storage (ECS / app-data/)
         s3_files_app_data_info = create_s3_files_app_data_storage(
             vpc_info,
             s3_bucket_name,
-            mount_sg_id=str(s3_files_info.get("mount_sg_id") or ""),
+            mount_sg_id="",
             ecs_sg_id=vpc_info.get("ecs_sg_id", ""),
             ecs_task_role_name=ecs_task_role_name,
         )

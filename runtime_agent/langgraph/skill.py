@@ -220,7 +220,7 @@ def _ensure_mcp_skill_body(skill: Skill) -> None:
 def format_skill_instructions(skill: Skill) -> str:
     """Prefix skill body with absolute SKILL_DIR for command-local use.
 
-    last30days and similar skills require SKILL_DIR = the directory containing
+    Skills with bundled scripts require SKILL_DIR = the directory containing
     SKILL.md. Do not set a process-global SKILL_DIR (skills may run in parallel);
     prefix each bash engine call with SKILL_DIR=... instead.
     """
@@ -467,11 +467,11 @@ SKILL_SYSTEM_PROMPT = (
     "2. 요청에 맞는 skill이 있으면 get_skill_instructions 도구로 상세 지침을 로드한다\n"
     "3. skill 지침에 따라 execute_code, write_file 등의 도구를 사용하여 작업을 수행한다\n"
     "4. 결과 파일이 있으면 upload_file_to_s3로 업로드하여 URL을 제공한다 "
-    "(S3 키는 {user_id}/artifacts/... ; .md/.json/.csv는 View URL. "
-    "채팅에 보이는 이미지(.png/.jpg/.gif/.webp)는 "
-    "upload_file_to_s3가 돌려준 Download(presigned https) URL을 "
-    "![설명](url)에 넣는다. "
-    "View URL과 로컬 artifacts/ 경로는 <img>에서 깨지므로 쓰지 않는다.)\n"
+    "(실제 S3 키는 users/{session-id}/{user_id}/artifacts/... 이다. "
+    "최종 답변의 파일 링크는 upload_file_to_s3가 돌려준 Download(presigned https) URL을 그대로 넣는다. "
+    "CloudFront 주소(https://…/{user}/artifacts/...)나 로컬 경로 artifacts/file 은 넣지 않는다. "
+    "채팅에 보이는 이미지(.png/.jpg/.gif/.webp)도 "
+    "Download URL을 ![설명](url)에 넣는다.)\n"
     "5. 최종 결과를 사용자에게 전달한다\n\n"
 )
 
@@ -518,7 +518,7 @@ def build_skill_prompt(skill_info: list) -> str:
         f"- WORKING_DIR: {WORKING_DIR}\n"
         f"- SKILLS_DIR: {SKILLS_DIR} "
         f"(builtin skills; also exported as $SKILLS_DIR; "
-        f"e.g. last30days → {os.path.join(SKILLS_DIR, 'last30days')})\n"
+        f"e.g. skill-creator → {os.path.join(SKILLS_DIR, 'skill-creator')})\n"
         f"- ARTIFACTS_DIR: {ARTIFACTS_DIR} (also $ARTIFACTS_DIR)\n"
         f"- USER_SKILLS_DIR: {USER_SKILLS_DIR} "
         f"(user-created skills only; also $USER_SKILLS_DIR; "
@@ -593,7 +593,7 @@ def build_command_prompt(plugin_name: str, command: str) -> str:
         f"- WORKING_DIR: {WORKING_DIR}\n"
         f"- SKILLS_DIR: {SKILLS_DIR} "
         f"(builtin skills; also exported as $SKILLS_DIR; "
-        f"e.g. last30days → {os.path.join(SKILLS_DIR, 'last30days')})\n"
+        f"e.g. skill-creator → {os.path.join(SKILLS_DIR, 'skill-creator')})\n"
         f"- ARTIFACTS_DIR: {ARTIFACTS_DIR} (also $ARTIFACTS_DIR)\n"
         f"- USER_SKILLS_DIR: {USER_SKILLS_DIR} "
         f"(user-created skills only; also $USER_SKILLS_DIR; "

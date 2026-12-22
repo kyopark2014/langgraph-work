@@ -22,10 +22,10 @@ export function stabilizeMessageKeys(prev: Message[], next: Message[]): Message[
 export function buildDisplayPrompt(prompt: string, files: string[]): string {
   if (prompt.trim()) return prompt.trim();
   if (files.length === 0) return "";
-  const onlyWorkspace = files.every((f) => f.startsWith("/mnt/workspace/"));
-  return onlyWorkspace
-    ? "첨부한 파일을 분석해주세요."
-    : "첨부한 이미지를 분석해주세요.";
+  const onlyImages = files.every((f) => /\.(png|jpe?g|gif|webp)$/i.test(f.split("?")[0]));
+  return onlyImages
+    ? "첨부한 이미지를 분석해주세요."
+    : "첨부한 파일을 분석해주세요.";
 }
 
 export function buildOptimisticUserMessage(
@@ -56,17 +56,6 @@ export function buildRagUploadNotice(taskId: string, message: string): Message {
   };
 }
 
-export function buildWikiUploadNotice(taskId: string, message: string): Message {
-  return {
-    id: `wiki-upload-${randomUUID()}`,
-    task_id: taskId,
-    role: "assistant",
-    content: message,
-    images: [],
-    tool_events: [],
-    created_at: new Date().toISOString(),
-  };
-}
 
 export function buildPendingAssistantMessage(
   taskId: string,

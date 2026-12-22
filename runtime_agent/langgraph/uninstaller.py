@@ -35,7 +35,7 @@ def load_config():
 # ============================================================================
 
 def agent_runtime_name(project_name: str) -> str:
-    """Return Bedrock AgentCore runtime name (e.g. langgraph_runtime)."""
+    """Return Bedrock AgentCore runtime name (e.g. langgraph_work)."""
     return project_name.replace("-", "_")
 
 
@@ -49,7 +49,7 @@ def _resolve_region(config: dict) -> str:
 
 
 def _project_name(config: dict) -> str:
-    return config.get("projectName") or "langgraph-runtime"
+    return config.get("projectName") or "langgraph-work"
 
 
 def _online_evaluation_config_name(project_name: str) -> str:

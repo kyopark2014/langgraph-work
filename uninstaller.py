@@ -16,14 +16,14 @@ from typing import List
 from botocore.exceptions import ClientError
 
 # Configuration
-project_name = "langgraph-runtime"
+project_name = "langgraph-work"
 region = "us-west-2"
 AGENTCORE_GATEWAY_REGION = "us-west-2"
 AGENTCORE_WEBSEARCH_GATEWAY_NAME = "managed-agent"
 
 
 def agent_runtime_name(project_name: str) -> str:
-    """Return Bedrock AgentCore runtime name (e.g. langgraph_runtime)."""
+    """Return Bedrock AgentCore runtime name (e.g. langgraph_work)."""
     return project_name.replace("-", "_")
 
 
@@ -2294,10 +2294,10 @@ def uninstall_agent_runtime(runtime_type: str = "langgraph") -> bool:
         runtime_type,
         "config.json",
     )
-    runtime_project_name = "langgraph-runtime"
+    runtime_project_name = "langgraph-work"
     try:
         with open(runtime_config_path, "r", encoding="utf-8") as f:
-            runtime_project_name = json.load(f).get("projectName", "langgraph-runtime")
+            runtime_project_name = json.load(f).get("projectName", "langgraph-work")
     except (OSError, json.JSONDecodeError):
         pass
     logger.info(f"  Agent runtime name: {agent_runtime_name(runtime_project_name)}")

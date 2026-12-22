@@ -1,6 +1,6 @@
 export type Theme = "light" | "dark";
 
-export const THEME_STORAGE_KEY = "langgraph-runtime-theme";
+export const THEME_STORAGE_KEY = "langgraph-work-theme";
 
 export function getStoredTheme(): Theme {
   try {

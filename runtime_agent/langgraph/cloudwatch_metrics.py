@@ -130,7 +130,7 @@ def _agent_runtime_name(project_name: str) -> str:
 
 
 def _load_runtime_context() -> dict[str, str]:
-    project_name = "langgraph-runtime"
+    project_name = "langgraph-work"
     runtime_name = _agent_runtime_name("agentic-work")
     region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "us-west-2"
 

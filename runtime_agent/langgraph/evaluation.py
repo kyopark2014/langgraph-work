@@ -32,7 +32,7 @@ T = TypeVar("T")
 
 
 def agent_runtime_name(project_name: str) -> str:
-    """Return Bedrock AgentCore runtime name (e.g. langgraph_runtime)."""
+    """Return Bedrock AgentCore runtime name (e.g. langgraph_work)."""
     return project_name.replace("-", "_")
 
 
