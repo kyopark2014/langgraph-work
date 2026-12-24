@@ -8,7 +8,8 @@ import json
 import re
 import uuid
 import base64
-import info 
+import info
+import identity_tool_interceptor
 import utils
 import file_ref_guard
 import checkpoint_s3
@@ -113,6 +114,7 @@ def update(
     if userId != user_id:
         user_id = userId
         logger.info(f"user_id: {user_id}")
+    identity_tool_interceptor.set_current_user_id(userId)
     # Isolate generated files under {SESSION_STORAGE_DIR}/{user_id}/artifacts + skills
     langgraph_agent.set_user_workspace(user_id)
     skill.set_user_workspace(user_id)
@@ -2184,12 +2186,12 @@ def append_tool_guidance_to_prompt(
     if "diagram-style" in selected_skills:
         extras.append(skill.DIAGRAM_STYLE_GUIDANCE)
 
-    if not mcp_servers and not extras:
+    if not mcp_servers and not extras and not memory_enabled:
         return system_prompt
 
     selected = {name.lower() for name in (mcp_servers or [])}
 
-    if "memory" in selected:
+    if memory_enabled:
         extras.append(skill.MEMORY_RECALL_GUIDANCE)
 
     parallel_tools: list[str] = []
@@ -2242,7 +2244,12 @@ async def create_agent(
 
     # builtin tools
     tools = langgraph_agent.get_builtin_tools()
-    logger.info(f"builtin_tools count: {len(tools)}")
+    if memory_enabled:
+        # In-process tool (was a stdio MCP server that cost ~30s of cold start).
+        import memory_tool
+
+        tools = tools + [memory_tool.recall_memory]
+    logger.info(f"builtin_tools count: {len(tools)} (memory_enabled={memory_enabled})")
         
     # mcp
     mcp_json = mcp_config.load_selected_config(mcp_servers)
@@ -2254,7 +2261,6 @@ async def create_agent(
     # UI may send "knowledge base"; load_selected_config maps it to "kb-retriever".
     scoped_user_id = user_id if user_id else "default"
     for server_name in (
-        "memory",
         "graph memory",
         "kb-retriever",
         "knowledge base",
@@ -2479,6 +2485,7 @@ active_skills = []
 current_id = None
 _active_agent_session = None
 _active_notion_authed = False
+_active_memory = None
 _cached_tools = None
 _cached_system_prompt = None
 _compiled_checkpointer = None
@@ -2515,7 +2522,7 @@ async def get_or_create_agent(
     checkpointer and ``thread_id`` are rebound to the new session.
     """
     global app, agent_config, active_mcp_servers, active_skills, current_id
-    global _active_agent_session, _active_notion_authed
+    global _active_agent_session, _active_memory, _active_notion_authed
     global _cached_tools, _cached_system_prompt, _compiled_checkpointer
 
     session_id = runtime_session_id or _checkpoint_session_id()
@@ -2531,6 +2538,7 @@ async def get_or_create_agent(
             and active_mcp_servers == mcp_servers
             and active_skills == skill_list
             and current_id == user_id
+            and _active_memory == memory_enabled
             and (not notion_needed or _active_notion_authed == notion_authed)
         )
         if cache_hit:
@@ -2565,6 +2573,7 @@ async def get_or_create_agent(
         active_mcp_servers = mcp_servers
         active_skills = skill_list
         current_id = user_id
+        _active_memory = memory_enabled
         _active_agent_session = session_id
         _active_notion_authed = notion_authed if notion_needed else False
 
