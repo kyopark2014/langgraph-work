@@ -72,7 +72,6 @@ reasoning_mode = 'Disable'
 debug_messages = []  # List to store debug messages
 
 config = utils.load_config()
-print(f"config: {config}")
 
 projectName = config.get("projectName", "es")
 bedrock_region = config.get("region", "ap-northeast-2")
@@ -2448,6 +2447,13 @@ async def create_agent(
         system_prompt, mcp_servers, skill_list=skill_list
     )
 
+    # Deferred tool loading: the model sees core tools, the rest load via search_tools.
+    import tool_search
+
+    tools, tool_search_cfg, tool_search_hint = tool_search.apply(tools, mcp_tool_servers)
+    if tool_search_hint:
+        system_prompt = system_prompt + "\n" + tool_search_hint
+
     if not tools:
         logger.warning("No tools available, using general conversation mode")
         return None, None
@@ -2471,6 +2477,7 @@ async def create_agent(
             "thread_id": thread_id,
             "tools": tools,
             "system_prompt": system_prompt,
+            "tool_search": tool_search_cfg,
         },
     }
     
@@ -2488,6 +2495,7 @@ _active_notion_authed = False
 _active_memory = None
 _cached_tools = None
 _cached_system_prompt = None
+_cached_tool_search = None
 _compiled_checkpointer = None
 _agent_build_lock = asyncio.Lock()
 # Parallel MCP startup. Sequential cold start waits on the slowest server last.
@@ -2524,6 +2532,7 @@ async def get_or_create_agent(
     global app, agent_config, active_mcp_servers, active_skills, current_id
     global _active_agent_session, _active_memory, _active_notion_authed
     global _cached_tools, _cached_system_prompt, _compiled_checkpointer
+    global _cached_tool_search
 
     session_id = runtime_session_id or _checkpoint_session_id()
     notion_authed = bool(
@@ -2556,6 +2565,7 @@ async def get_or_create_agent(
                     "thread_id": thread_id,
                     "tools": _cached_tools,
                     "system_prompt": _cached_system_prompt,
+                    "tool_search": _cached_tool_search,
                 },
             }
             logger.info(
@@ -2581,6 +2591,7 @@ async def get_or_create_agent(
         configurable = (agent_config or {}).get("configurable") or {}
         _cached_tools = configurable.get("tools")
         _cached_system_prompt = configurable.get("system_prompt")
+        _cached_tool_search = configurable.get("tool_search")
         _compiled_checkpointer = checkpointer
         return app, agent_config
 
